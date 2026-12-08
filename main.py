@@ -31,6 +31,7 @@ import logging
 import logging.handlers
 import os
 import queue
+import sys
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -71,7 +72,10 @@ DEFAULT_RETRIES = "1"         # [FIX-08]
 PROJECT_FILETYPES = [("工程文件", "*.json"), ("所有文件", "*.*")]
 BIG_DEVICE_THRESHOLD = 50     # [FIX-26]
 BIG_TASK_THRESHOLD = 200      # 设备数 x 配置数，防止少量设备大量配置时无提示
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):  # PyInstaller onefile: __file__ 指向临时解压目录
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VALUE_FORMAT_LABEL_LIST = [VALUE_FORMAT_LABELS[f] for f in VALUE_FORMATS]
 
 

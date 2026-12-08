@@ -56,6 +56,16 @@ tests/                  单元测试
 FIXLOG.md               修复记录（改代码前请先读）
 ```
 
+## 独立 exe（无需 Python）
+
+打包好的单文件程序在 `dist/ModbusScanTools.exe`，双击即可运行：
+
+- Python / tkinter / pymodbus 及所需运行库全部打进这一个 exe；
+- 只依赖 Windows 系统自带 DLL（KERNEL32 / USER32 / GDI32 / ADVAPI32 / COMCTL32）；
+- 日志写在 exe 同目录的 `.temp/modbus-scan.log`，不会随临时解压目录消失。
+
+重新打包：双击 `build_exe.bat`（需要虚拟环境中已安装 `pyinstaller`）。
+
 ## 运行测试
 
 不需要网络，也不需要安装 pymodbus：
