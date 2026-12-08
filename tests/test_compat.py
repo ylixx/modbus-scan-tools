@@ -85,6 +85,12 @@ class CompatTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             compat.create_client("127.0.0.1", 502, 1)
 
+    @unittest.skipUnless(compat.PYMODBUS_OK, "未安装 pymodbus")
+    def test_create_client_disables_library_retries(self):
+        """工具层统一控制重试，避免和 pymodbus 内部 retries 叠加。"""
+        client = compat.create_client("127.0.0.1", 502, 1)
+        self.assertEqual(getattr(client, "retries", None), 0)
+
     def test_import_flags_consistent(self):
         self.assertIsInstance(compat.PYMODBUS_OK, bool)
         if not compat.PYMODBUS_OK:

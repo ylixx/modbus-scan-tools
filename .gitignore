@@ -9,6 +9,10 @@ build/
 __pycache__/
 *.pyc
 
+# Local environment / backups
+.venv/
+*.bak.*
+
 # OS
 Thumbs.db
 desktop.ini

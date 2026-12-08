@@ -180,6 +180,23 @@ class ExtractValuesTests(unittest.TestCase):
         self.assertEqual(values, ["1", "2", "3"])
         self.assertEqual(raw, [1, 2, 3])
 
+    def test_register_value_formats(self):
+        rr = FakeResponse(registers=[0x1234, 0xFFFE, 0x0001, 0x0002])
+        self.assertEqual(
+            extract_values(rr, 3, 4, "hex")[0], ["0x1234", "0xFFFE", "0x0001", "0x0002"]
+        )
+        self.assertEqual(
+            extract_values(rr, 3, 4, "signed16")[0], ["4660", "-2", "1", "2"]
+        )
+        self.assertEqual(
+            extract_values(rr, 3, 4, "u32_hi")[0],
+            [str((0x1234 << 16) | 0xFFFE), str((0x0001 << 16) | 0x0002)],
+        )
+        self.assertEqual(
+            extract_values(rr, 3, 2, "u32_lo")[0],
+            [str((0xFFFE << 16) | 0x1234)],
+        )
+
 
 class WorkerTests(unittest.TestCase):
     def test_finished_is_last_message(self):
@@ -323,6 +340,18 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(results), 10)
         progress = [e for e in events if e[0] == "progress"]
         self.assertEqual(progress[-1], ("progress", 10, 10))
+
+    def test_elapsed_includes_retry_delay(self):
+        """重试成功时，耗时必须包含重试间隔，不能只算最后一次读取。"""
+        client = FakeClient(script=[FakeIOResponse(), FakeResponse(registers=[42])])
+
+        def factory(host, port, timeout):
+            return client
+
+        events = run_worker([Device("10.0.0.1")], [ScanConfig(3, 0, 1)], factory, retries=1)
+        result = results_of(events)[(0, 0)]
+        self.assertEqual(result.status, "ok")
+        self.assertGreaterEqual(result.elapsed, 0.01)
 
     def test_worker_uses_config_snapshot(self):
         """[FIX-04] worker 只认传入的拷贝。"""

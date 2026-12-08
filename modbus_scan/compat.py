@@ -128,10 +128,21 @@ def read_payload(client, code: int, address: int, count: int, device_id: int):
 # 3. 客户端构造
 # --------------------------------------------------------------------------
 def create_client(host: str, port: int, timeout: float):
-    """创建 ModbusTcpClient。host 位置传参在 2.x / 3.x 都可用。"""
+    """创建 ModbusTcpClient。host 位置传参在 2.x / 3.x 都可用。
+
+    pymodbus 3.x 默认 ``retries=3``，会和工具层的"重试"参数叠加，
+    导致超时预期失控。这里检测到该参数时显式置 0，重试统一由
+    :class:`~modbus_scan.worker.ScanWorker` 控制；2.x 没有该参数则跳过。
+    """
     if not PYMODBUS_OK:
         raise RuntimeError("pymodbus 未安装")
-    return ModbusTcpClient(host, port=port, timeout=timeout)
+    kwargs = {"port": port, "timeout": timeout}
+    try:
+        if "retries" in inspect.signature(ModbusTcpClient.__init__).parameters:
+            kwargs["retries"] = 0
+    except (TypeError, ValueError):  # pragma: no cover - 签名不可读时按老版本处理
+        pass
+    return ModbusTcpClient(host, **kwargs)
 
 
 def pymodbus_version() -> str:

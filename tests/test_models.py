@@ -113,11 +113,11 @@ class AggregateTests(unittest.TestCase):
 
     def test_mixed(self):
         results = [ScanResult(status="ok"), ScanResult(status="timeout", error="超时")]
-        self.assertEqual(aggregate_status(results), "1/2 ok | ok 1, timeout 1")
+        self.assertEqual(aggregate_status(results), "1/2 ok | timeout 1")
 
     def test_pending_not_counted_as_ok(self):
         results = [ScanResult(status="ok"), ScanResult(status="pending")]
-        self.assertEqual(aggregate_status(results), "1/2 ok | ok 1")
+        self.assertEqual(aggregate_status(results), "1/2 ok")
 
     def test_empty(self):
         self.assertEqual(aggregate_status([]), "")
@@ -133,6 +133,29 @@ class AggregateTests(unittest.TestCase):
         text = collect_errors(results, max_items=2)
         self.assertIn("e1", text)
         self.assertIn("…共 4 条", text)
+
+
+class DisplayFormatTests(unittest.TestCase):
+    def test_manual_mode_column_labels_use_manual_addresses(self):
+        configs, _ = build_scan_configs([3], 40001, 2, 1, 1)
+        self.assertEqual(configs[0].column_labels, ["03-40001", "03-40002"])
+        self.assertEqual(configs[0].display_addresses, [40001, 40002])
+
+    def test_protocol_mode_column_labels_unchanged(self):
+        configs, _ = build_scan_configs([3], 7, 2, 1, 0)
+        self.assertEqual(configs[0].column_labels, ["03-7", "03-8"])
+
+    def test_value_format_stored_and_validated(self):
+        configs, _ = build_scan_configs([3], 0, 2, 1, 0, "hex")
+        self.assertEqual(configs[0].value_format, "hex")
+        with self.assertRaises(ValueError):
+            build_scan_configs([3], 0, 2, 1, 0, "bogus")
+
+    def test_u32_format_requires_even_count(self):
+        with self.assertRaises(ValueError):
+            build_scan_configs([3], 0, 3, 1, 0, "u32_hi")
+        configs, _ = build_scan_configs([3], 0, 4, 1, 0, "u32_hi")
+        self.assertEqual(configs[0].value_format, "u32_hi")
 
 
 if __name__ == "__main__":

@@ -59,6 +59,18 @@ DEFAULT_PORT_STR = str(DEFAULT_PORT)
 
 _ADDR_MODE_LABELS = {0: "协议", 1: "手册"}
 
+#: 寄存器值显示格式。dec/hex/signed16 按 16 位寄存器逐个显示；
+#: u32_hi/u32_lo 把相邻两个寄存器合成 32 位无符号整数。
+VALUE_FORMATS = ("dec", "hex", "signed16", "u32_hi", "u32_lo")
+VALUE_FORMAT_LABELS = {
+    "dec": "十进制(16位)",
+    "hex": "十六进制(16位)",
+    "signed16": "有符号(16位)",
+    "u32_hi": "32位 高字在前",
+    "u32_lo": "32位 低字在前",
+}
+_U32_FORMATS = ("u32_hi", "u32_lo")
+
 
 # --------------------------------------------------------------------------
 # 数据模型
@@ -83,6 +95,7 @@ class ScanConfig:
     slave_id: int = 1
     raw_start: Optional[int] = None   # 用户输入的原始地址（用于显示）
     addr_mode: int = 0                # 0=协议(0-based) 1=手册(1-based)
+    value_format: str = "dec"         # 寄存器值显示格式，见 VALUE_FORMATS
 
     @property
     def code_name(self) -> str:
@@ -111,9 +124,15 @@ class ScanConfig:
         )
 
     @property
+    def display_addresses(self) -> List[int]:
+        """表头/CSV 使用的地址口径：跟用户在配置列表里看到的一致。"""
+        base = self.display_start if self.addr_mode == 1 else self.start
+        return [base + j for j in range(self.count)]
+
+    @property
     def column_labels(self) -> List[str]:
         """该配置展开成 ``count`` 列时的表头文字。"""
-        return [f"{self.code:02d}-{self.start + j}" for j in range(self.count)]
+        return [f"{self.code:02d}-{addr}" for addr in self.display_addresses]
 
 
 @dataclass
@@ -185,6 +204,7 @@ def build_scan_configs(
     count: int,
     slave_id: int,
     addr_mode: int = 0,
+    value_format: str = "dec",
 ) -> Tuple[List[ScanConfig], List[str]]:
     """按界面输入构造一批读取配置。
 
@@ -216,12 +236,17 @@ def build_scan_configs(
     if not (MIN_SLAVE_ID <= slave_id <= MAX_SLAVE_ID):
         raise ValueError(f"从站ID必须是 {MIN_SLAVE_ID}-{MAX_SLAVE_ID} 的数字")
 
+    if value_format not in VALUE_FORMATS:
+        raise ValueError(f"未知的显示格式: {value_format}")
+    if count < 1:
+        raise ValueError("读取数量必须大于 0")
+    if value_format in _U32_FORMATS and count % 2 != 0:
+        raise ValueError("32 位显示时读取数量必须是偶数（两个寄存器合成一个值）")
+
     warnings: List[str] = []
     configs: List[ScanConfig] = []
     for code in codes:
         limit = MAX_COUNT_BY_CODE[code]
-        if count < 1:
-            raise ValueError("读取数量必须大于 0")
         if count > limit:
             # [FIX-21] 上限按功能码区分，不再一刀切 125
             raise ValueError(
@@ -239,6 +264,7 @@ def build_scan_configs(
                 slave_id=slave_id,
                 raw_start=raw_start,
                 addr_mode=addr_mode,
+                value_format=value_format,
             )
         )
     if len(set(configs)) != len(configs):
@@ -263,16 +289,18 @@ def aggregate_status(results: Sequence[ScanResult]) -> str:
     if not done:
         return ""
     ok_count = sum(1 for r in done if r.ok)
-    if ok_count == len(done) and len(done) == len(results):
-        return f"ok {ok_count}/{len(results)}"
     if ok_count == len(results):
-        return f"ok {ok_count}/{len(results)}"
+        return f"ok {len(results)}/{len(results)}"
+    # "ok n" 已经放在前缀里，明细里不再重复列出 ok
     parts = []
     for status in _STATUS_ORDER:
+        if status == "ok":
+            continue
         n = sum(1 for r in done if r.status == status)
         if n:
             parts.append(f"{status} {n}")
-    return f"{ok_count}/{len(results)} ok | " + ", ".join(parts)
+    prefix = f"{ok_count}/{len(results)} ok"
+    return prefix + (" | " + ", ".join(parts) if parts else "")
 
 
 def collect_errors(results: Sequence[ScanResult], max_items: int = 3) -> str:

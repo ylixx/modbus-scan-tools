@@ -117,13 +117,29 @@ def classify_failure(message: str) -> str:
     return "error"
 
 
-def extract_values(rr, code: int, count: int):
-    """把响应转成 ``(显示值列表, 原始值列表)``，长度不超过 ``count``。 [FIX-16]"""
+def extract_values(rr, code: int, count: int, value_format: str = "dec"):
+    """把响应转成 ``(显示值列表, 原始值列表)``，长度不超过 ``count``。 [FIX-16]
+
+    线圈/离散输入固定显示 ON/OFF；寄存器按 ``value_format`` 显示：
+    dec / hex / signed16 为 16 位口径，u32_hi / u32_lo 把相邻两个寄存器
+    合成 32 位无符号整数（此时显示值数量约为寄存器数的一半）。
+    """
     if code in (1, 2):
         bits = list(getattr(rr, "bits", []) or [])[:count]
         return ["ON" if b else "OFF" for b in bits], [1 if b else 0 for b in bits]
-    regs = list(getattr(rr, "registers", []) or [])[:count]
-    return [str(v) for v in regs], [int(v) for v in regs]
+    regs = [int(v) for v in list(getattr(rr, "registers", []) or [])[:count]]
+    if value_format == "hex":
+        return [f"0x{v:04X}" for v in regs], regs
+    if value_format == "signed16":
+        return [str(v - 0x10000 if v & 0x8000 else v) for v in regs], regs
+    if value_format in ("u32_hi", "u32_lo"):
+        combined = []
+        for i in range(0, len(regs) - 1, 2):
+            first, second = regs[i], regs[i + 1]
+            hi, lo = (first, second) if value_format == "u32_hi" else (second, first)
+            combined.append((hi << 16) | lo)
+        return [str(v) for v in combined], combined
+    return [str(v) for v in regs], regs
 
 
 # --------------------------------------------------------------------------
@@ -276,37 +292,43 @@ class ScanWorker(threading.Thread):
     def _read_config(self, client, di: int, ci: int, cfg: ScanConfig) -> ScanResult:
         attempts_allowed = 1 + self.retries
         last = ScanResult(status="error", error="未知错误")
+        total_elapsed = 0.0  # 含所有重试耗时与重试间隔，不能只算最后一次
         for attempt in range(1, attempts_allowed + 1):
             if self.stopped and attempt > 1:
-                return ScanResult(status="cancelled", attempts=attempt - 1)
+                return ScanResult(
+                    status="cancelled", attempts=attempt - 1, elapsed=total_elapsed
+                )
             if attempt > 1:
                 time.sleep(self.retry_delay)
+                total_elapsed += self.retry_delay
             started = time.monotonic()
             try:
                 rr = compat.read_payload(
                     client, cfg.code, cfg.start, cfg.count, cfg.slave_id
                 )
             except (socket.timeout, TimeoutError) as exc:
-                elapsed = time.monotonic() - started
+                attempt_elapsed = time.monotonic() - started
+                total_elapsed += attempt_elapsed
                 last = ScanResult(
                     status="timeout",
-                    elapsed=elapsed,
+                    elapsed=total_elapsed,
                     error=f"超时: {exc}",
                     timestamp=time.time(),
                     attempts=attempt,
                 )
                 self._log(
                     f"  -> {cfg.group_label} 地址{cfg.start} 第{attempt}次超时 "
-                    f"({elapsed * 1000:.0f}ms)"
+                    f"({attempt_elapsed * 1000:.0f}ms, 累计 {total_elapsed * 1000:.0f}ms)"
                 )
                 continue
             except Exception as exc:
-                elapsed = time.monotonic() - started
+                attempt_elapsed = time.monotonic() - started
+                total_elapsed += attempt_elapsed
                 message = f"{type(exc).__name__}: {exc}"
                 status = classify_failure(message)
                 last = ScanResult(
                     status=status,
-                    elapsed=elapsed,
+                    elapsed=total_elapsed,
                     error=message,
                     timestamp=time.time(),
                     attempts=attempt,
@@ -316,11 +338,12 @@ class ScanWorker(threading.Thread):
                     break  # 连接层面的问题，重试意义不大
                 continue
 
-            elapsed = time.monotonic() - started
+            attempt_elapsed = time.monotonic() - started
+            total_elapsed += attempt_elapsed
             if rr is None:  # 3.12+ 的 no_response_expected 会返回 None
                 last = ScanResult(
                     status="error",
-                    elapsed=elapsed,
+                    elapsed=total_elapsed,
                     error="设备返回空响应",
                     timestamp=time.time(),
                     attempts=attempt,
@@ -334,7 +357,7 @@ class ScanWorker(threading.Thread):
                 status = "fail" if is_protocol_exception(rr) else classify_failure(message)
                 last = ScanResult(
                     status=status,
-                    elapsed=elapsed,
+                    elapsed=total_elapsed,
                     error=message,
                     timestamp=time.time(),
                     attempts=attempt,
@@ -344,15 +367,15 @@ class ScanWorker(threading.Thread):
                     break  # [FIX-08] 非法地址/数据值，重试不会变
                 continue
 
-            values, raw = extract_values(rr, cfg.code, cfg.count)  # [FIX-16]
+            values, raw = extract_values(rr, cfg.code, cfg.count, cfg.value_format)
             preview = " ".join(values[:10]) + (" ..." if len(values) > 10 else "")
             self._log(
-                f"  -> {cfg.group_label} 成功 {elapsed * 1000:.0f}ms "
-                f"({attempt} 次尝试) 值={preview}"
+                f"  -> {cfg.group_label} 成功 {attempt_elapsed * 1000:.0f}ms "
+                f"(累计 {total_elapsed * 1000:.0f}ms, {attempt} 次尝试) 值={preview}"
             )
             return ScanResult(
                 status="ok",
-                elapsed=elapsed,
+                elapsed=total_elapsed,
                 values=values,
                 raw=raw,
                 timestamp=time.time(),

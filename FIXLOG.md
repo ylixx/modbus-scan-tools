@@ -297,3 +297,30 @@ PYTHONPATH=/tmp/site38 python3 -m unittest tests.test_integration_pymodbus -v
 6. 全量回归：`python -m unittest discover -s tests -v`
 7. 新增修复请同时：源码里加 `[FIX-xx]` 标记 + 在本文件登记条目
    （`tests/test_gui_static.py::test_fixlog_mentions_every_fix_tag_in_code` 会强制检查两边对得上）
+
+---
+
+## 7. 2026-12-08 使用体验增强（未新增 FIX 编号）
+
+本轮按代码走查结果做了以下调整，均已补测试并全量回归：
+
+* **扫描期间锁定更多入口**：`从文件导入 / 保存工程 / 加载工程` 及新增的配置编辑按钮
+  加入 `_edit_widgets`，并在对应 callback 里二次判断 `self._scanning`。
+  原来 Tk 禁用控件的 `insert/delete` 会被静默忽略，但 Python 侧的 `self.configs`
+  仍会被 `_on_load_project` 改写，导致界面与内部状态脱节。
+* **重试口径统一**：`compat.create_client()` 检测到 pymodbus 支持 `retries` 时显式置 0，
+  取消库内部 3 次重试与工具层重试的叠加。
+* **耗时累计**：`ScanWorker._read_config()` 的 `elapsed` 现在是所有尝试 + 重试间隔的总和。
+* **地址口径统一**：`ScanConfig.display_addresses` 让表格列头与 CSV 第二行表头跟随
+  "协议/手册"模式，和配置列表显示一致。
+* **多配置配色**：同一行含多种功能码时不再用最后一条配置给整行上底色，
+  改由上方的列色条标识功能码，避免误导。
+* **配置管理**：新增功能码全选/全不选、配置编辑回填、上移/下移。
+* **数值显示格式**：新增十进制/十六进制/有符号 16 位/32 位高低字组合，
+  随工程文件一起保存；32 位格式要求读取数量为偶数。
+* **自动重扫**：新增间隔与轮数（0=无限），手动停止后不再继续；每轮覆盖上一轮结果。
+* **导入编码**：去掉 `latin-1` 无脑兜底，增加 UTF-16 与文本特征校验。
+* **日志路径**：基于 `__file__` 的绝对路径 `.temp`，避免换工作目录后日志散落。
+* **批量确认**：除设备数外，总任务数超过 200 也要求确认。
+* **扫描中导出**：会提示当前是部分结果。
+* **状态文案**：`1/2 ok | ok 1` 简化为 `1/2 ok`。

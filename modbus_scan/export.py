@@ -71,7 +71,7 @@ def build_rows(
     # 第二行：地址表头
     header2: List[str] = ["设备"]
     for cfg in configs:
-        header2.extend(str(cfg.start + j) for j in range(cfg.count))
+        header2.extend(str(addr) for addr in cfg.display_addresses)
     header2.extend([""] * len(META_HEADERS))
 
     rows: List[List[str]] = [header1, header2]

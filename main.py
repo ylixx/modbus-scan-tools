@@ -43,6 +43,8 @@ from modbus_scan.models import (
     MIN_TIMEOUT,
     MIN_WORKERS,
     CODE_NAMES,
+    VALUE_FORMATS,
+    VALUE_FORMAT_LABELS,
     ScanConfig,
     build_scan_configs,
     parse_devices,
@@ -68,12 +70,15 @@ DEFAULT_WORKERS = "5"         # [FIX-26] 默认并发从 10 降到 5
 DEFAULT_RETRIES = "1"         # [FIX-08]
 PROJECT_FILETYPES = [("工程文件", "*.json"), ("所有文件", "*.*")]
 BIG_DEVICE_THRESHOLD = 50     # [FIX-26]
+BIG_TASK_THRESHOLD = 200      # 设备数 x 配置数，防止少量设备大量配置时无提示
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+VALUE_FORMAT_LABEL_LIST = [VALUE_FORMAT_LABELS[f] for f in VALUE_FORMATS]
 
 
 # --------------------------------------------------------------------------
 # 日志：文件 + 界面  [FIX-25]
 # --------------------------------------------------------------------------
-def setup_logging(log_dir: str = ".temp") -> str:
+def setup_logging(log_dir: str = os.path.join(BASE_DIR, ".temp")) -> str:
     """配置 ``modbus_scan`` 日志器：滚动文件，返回日志路径。
 
     约定：worker 只往队列发 ``("log", msg)``；写文件由界面的 ``_append_log``
@@ -92,6 +97,15 @@ def setup_logging(log_dir: str = ".temp") -> str:
         )
         root.addHandler(handler)
     return path
+
+
+def _looks_like_text(value: str) -> bool:
+    """粗略判断解码结果是不是文本，避免把二进制当 latin-1 乱码导入。"""
+    if not value or "\x00" in value:
+        return False
+    sample = value[:5000]
+    allowed = sum(ch.isprintable() or ch in "\r\n\t" for ch in sample)
+    return allowed / len(sample) >= 0.95
 
 
 # --------------------------------------------------------------------------
@@ -115,6 +129,10 @@ class MainWindow:
         self._col_ids: list[str] = []
         self._col_offsets: dict[int, int] = {}
         self._scanning = False
+        self._stop_requested = False
+        self._repeat_round = 0
+        self._repeat_after_id = None
+        self._mixed_codes = False
 
         self._build_ui()
         root.protocol("WM_DELETE_WINDOW", self._on_close)  # [FIX-14]
@@ -139,12 +157,13 @@ class MainWindow:
 
         # ===== 左侧 =====
         gb_dev = ttk.LabelFrame(left_frame, text="设备列表 (IP:端口，每行一个或逗号分隔)")
-        gb_dev.pack(fill=tk.X, pady=(0, 8))
+        gb_dev.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
         self.txt_devices = tk.Text(gb_dev, height=10, width=42)
-        self.txt_devices.pack(fill=tk.X, padx=4, pady=4)
+        self.txt_devices.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
         h1 = ttk.Frame(gb_dev)
         h1.pack(fill=tk.X, padx=4, pady=(0, 4))
-        ttk.Button(h1, text="从文件导入…", command=self._on_import).pack(side=tk.LEFT)
+        self.btn_import = ttk.Button(h1, text="从文件导入…", command=self._on_import)
+        self.btn_import.pack(side=tk.LEFT)
         self.lbl_dev_count = ttk.Label(h1, text="设备数: 0")
         self.lbl_dev_count.pack(side=tk.LEFT, padx=8)
         self.txt_devices.bind("<<Modified>>", lambda e: self._update_dev_count())
@@ -161,6 +180,18 @@ class MainWindow:
             var = tk.BooleanVar(value=False)
             self.var_codes.append(var)
             ttk.Checkbutton(cfg_row1, text=name, variable=var).pack(side=tk.LEFT, padx=3)
+
+        cfg_row2 = ttk.Frame(gb_cfg)
+        cfg_row2.pack(fill=tk.X, padx=4, pady=(0, 4))
+        ttk.Label(cfg_row2, text="快捷:").pack(side=tk.LEFT)
+        self.btn_codes_all = ttk.Button(
+            cfg_row2, text="全选", width=6, command=lambda: self._on_toggle_codes(True)
+        )
+        self.btn_codes_all.pack(side=tk.LEFT, padx=3)
+        self.btn_codes_none = ttk.Button(
+            cfg_row2, text="全不选", width=8, command=lambda: self._on_toggle_codes(False)
+        )
+        self.btn_codes_none.pack(side=tk.LEFT, padx=3)
 
         cfg_row3 = ttk.Frame(gb_cfg)
         cfg_row3.pack(fill=tk.X, padx=4, pady=4)
@@ -185,17 +216,40 @@ class MainWindow:
         self.ent_slave.insert(0, "1")
         self.ent_slave.pack(side=tk.LEFT, padx=4)
 
+        cfg_row5 = ttk.Frame(gb_cfg)
+        cfg_row5.pack(fill=tk.X, padx=4, pady=4)
+        ttk.Label(cfg_row5, text="数值显示:").pack(side=tk.LEFT)
+        self.cb_value_format = ttk.Combobox(
+            cfg_row5, width=18, state="readonly", values=VALUE_FORMAT_LABEL_LIST
+        )
+        self.cb_value_format.current(0)
+        self.cb_value_format.pack(side=tk.LEFT, padx=4)
+
         self.btn_add_cfg = ttk.Button(gb_cfg, text="+ 添加到列表", command=self._on_add_config)
         self.btn_add_cfg.pack(fill=tk.X, padx=4, pady=4)
 
         gb_list = ttk.LabelFrame(left_frame, text="已添加的读取配置")
-        gb_list.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
-        self.lst_configs = tk.Listbox(gb_list, height=3)
-        self.lst_configs.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
-        self.btn_del_cfg = ttk.Button(gb_list, text="删除选中", command=self._on_del_config)
-        self.btn_del_cfg.pack(side=tk.LEFT, padx=4, pady=(0, 4))
-        self.btn_clear_cfg = ttk.Button(gb_list, text="清除全部", command=self._on_clear_configs)
-        self.btn_clear_cfg.pack(side=tk.RIGHT, padx=4, pady=(0, 4))
+        gb_list.pack(fill=tk.X, pady=(0, 8))
+        self.lst_configs = tk.Listbox(gb_list, height=10)
+        self.lst_configs.pack(fill=tk.X, padx=4, pady=4)
+        list_btns = ttk.Frame(gb_list)
+        list_btns.pack(fill=tk.X, padx=4, pady=(0, 4))
+        self.btn_edit_cfg = ttk.Button(list_btns, text="编辑", width=6, command=self._on_edit_config)
+        self.btn_edit_cfg.pack(side=tk.LEFT, padx=2)
+        self.btn_move_up = ttk.Button(
+            list_btns, text="↑", width=3, command=lambda: self._on_move_config(-1)
+        )
+        self.btn_move_up.pack(side=tk.LEFT, padx=2)
+        self.btn_move_down = ttk.Button(
+            list_btns, text="↓", width=3, command=lambda: self._on_move_config(1)
+        )
+        self.btn_move_down.pack(side=tk.LEFT, padx=2)
+        self.btn_del_cfg = ttk.Button(list_btns, text="删除", width=6, command=self._on_del_config)
+        self.btn_del_cfg.pack(side=tk.LEFT, padx=2)
+        self.btn_clear_cfg = ttk.Button(
+            list_btns, text="清除全部", command=self._on_clear_configs
+        )
+        self.btn_clear_cfg.pack(side=tk.RIGHT, padx=2)
 
         gb_param = ttk.LabelFrame(left_frame, text="读取参数")
         gb_param.pack(fill=tk.X, pady=(0, 8))
@@ -214,6 +268,22 @@ class MainWindow:
         self.ent_retries.insert(0, DEFAULT_RETRIES)
         self.ent_retries.pack(side=tk.LEFT, padx=4)
 
+        p_row2 = ttk.Frame(gb_param)
+        p_row2.pack(fill=tk.X, padx=4, pady=(0, 4))
+        self.var_repeat = tk.BooleanVar(value=False)
+        self.chk_repeat = ttk.Checkbutton(
+            p_row2, text="自动重扫", variable=self.var_repeat
+        )
+        self.chk_repeat.pack(side=tk.LEFT)
+        ttk.Label(p_row2, text="间隔(秒):").pack(side=tk.LEFT, padx=(8, 0))
+        self.ent_repeat_interval = ttk.Entry(p_row2, width=6)
+        self.ent_repeat_interval.insert(0, "5")
+        self.ent_repeat_interval.pack(side=tk.LEFT, padx=4)
+        ttk.Label(p_row2, text="轮数(0=无限):").pack(side=tk.LEFT, padx=(8, 0))
+        self.ent_repeat_rounds = ttk.Entry(p_row2, width=6)
+        self.ent_repeat_rounds.insert(0, "0")
+        self.ent_repeat_rounds.pack(side=tk.LEFT, padx=4)
+
         hb = ttk.Frame(left_frame)
         hb.pack(fill=tk.X, pady=4)
         self.btn_start = ttk.Button(hb, text="▶ 开始扫描", command=self._on_start)
@@ -229,12 +299,10 @@ class MainWindow:
         # 工程保存/加载  [FIX-17]
         pj = ttk.Frame(left_frame)
         pj.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(pj, text="保存工程…", command=self._on_save_project).pack(
-            side=tk.LEFT, padx=2, fill=tk.X, expand=True
-        )
-        ttk.Button(pj, text="加载工程…", command=self._on_load_project).pack(
-            side=tk.LEFT, padx=2, fill=tk.X, expand=True
-        )
+        self.btn_save_project = ttk.Button(pj, text="保存工程…", command=self._on_save_project)
+        self.btn_save_project.pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
+        self.btn_load_project = ttk.Button(pj, text="加载工程…", command=self._on_load_project)
+        self.btn_load_project.pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
 
         # ===== 右侧表格 =====
         right_inner = ttk.Frame(right_frame)
@@ -272,9 +340,14 @@ class MainWindow:
         self.lbl_legend.pack(side=tk.LEFT, anchor=tk.W)
 
         self._edit_widgets = [
-            self.txt_devices, self.btn_add_cfg, self.btn_del_cfg, self.btn_clear_cfg,
-            self.lst_configs, self.ent_start, self.ent_count, self.ent_slave,
-            self.cb_addr_mode,
+            self.txt_devices, self.btn_import, self.btn_add_cfg,
+            self.btn_codes_all, self.btn_codes_none,
+            self.btn_edit_cfg, self.btn_move_up, self.btn_move_down,
+            self.btn_del_cfg, self.btn_clear_cfg, self.lst_configs,
+            self.ent_start, self.ent_count, self.ent_slave,
+            self.cb_addr_mode, self.cb_value_format,
+            self.chk_repeat, self.ent_repeat_interval, self.ent_repeat_rounds,
+            self.btn_save_project, self.btn_load_project,
         ]
 
     # ---- 设备列表 ----
@@ -294,27 +367,36 @@ class MainWindow:
         return devices
 
     def _on_import(self):
+        if self._scanning:
+            messagebox.showinfo("提示", "扫描进行中，请先停止或等待完成再导入")
+            return
         path = filedialog.askopenfilename(
             title="导入设备列表",
             filetypes=[("文本文件", "*.txt *.csv"), ("所有文件", "*.*")],
         )
         if not path:
             return
-        # [FIX-11] 中文 Windows 下的清单常常是 GBK，不能只按 UTF-8 读
+        # [FIX-11] 中文 Windows 下的清单常常是 GBK；同时校验解码结果，
+        # 不再用 latin-1 无脑兜底把二进制/UTF-16 读成乱码。
         text = None
         last_error = None
-        for encoding in ("utf-8-sig", "gbk", "gb18030", "latin-1"):
+        for encoding in ("utf-8-sig", "utf-16", "gbk", "gb18030"):
             try:
                 with open(path, "r", encoding=encoding) as handle:
-                    text = handle.read()
-                break
+                    candidate = handle.read()
             except Exception as exc:
                 last_error = exc
+                continue
+            if _looks_like_text(candidate):
+                text = candidate
+                break
+            last_error = f"{encoding} 解码结果不像文本"
         if text is None:
-            messagebox.showwarning("导入失败", f"无法读取文件: {last_error}")
+            messagebox.showwarning("导入失败", f"无法识别文本编码或文件内容异常: {last_error}")
             return
         self.txt_devices.delete("1.0", tk.END)
         self.txt_devices.insert("1.0", text)
+        self._update_dev_count()
         self._append_log(f"[导入] 从 {os.path.basename(path)} 导入设备列表")
 
     # ---- 读取配置 ----
@@ -330,7 +412,8 @@ class MainWindow:
         # 校验与构造统一交给 models，GUI 只负责提示  [FIX-10][FIX-21]
         try:
             new_configs, warnings = build_scan_configs(
-                codes, raw_start, count, slave_id, self.cb_addr_mode.current()
+                codes, raw_start, count, slave_id, self.cb_addr_mode.current(),
+                VALUE_FORMATS[self.cb_value_format.current()],
             )
         except ValueError as exc:
             messagebox.showwarning("错误", str(exc))
@@ -349,6 +432,46 @@ class MainWindow:
         self.ent_slave.delete(0, tk.END)
         self.ent_slave.insert(0, "1")
         self.cb_addr_mode.current(0)
+        self.cb_value_format.current(0)
+
+    def _on_toggle_codes(self, selected: bool):
+        for var in self.var_codes:
+            var.set(selected)
+
+    def _on_edit_config(self):
+        """把选中的配置回填到输入区并移除，编辑后再“添加到列表”。"""
+        sel = self.lst_configs.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        cfg = self.configs.pop(idx)
+        self.lst_configs.delete(idx)
+        for i, var in enumerate(self.var_codes):
+            var.set(i + 1 == cfg.code)
+        self.ent_start.delete(0, tk.END)
+        self.ent_start.insert(0, str(cfg.display_start))
+        self.ent_count.delete(0, tk.END)
+        self.ent_count.insert(0, str(cfg.count))
+        self.ent_slave.delete(0, tk.END)
+        self.ent_slave.insert(0, str(cfg.slave_id))
+        self.cb_addr_mode.current(cfg.addr_mode)
+        if cfg.value_format in VALUE_FORMATS:
+            self.cb_value_format.current(VALUE_FORMATS.index(cfg.value_format))
+        self._append_log("[编辑] 已把选中配置回填到输入区，修改后请重新添加")
+
+    def _on_move_config(self, delta: int):
+        sel = self.lst_configs.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        target = idx + delta
+        if not (0 <= target < len(self.configs)):
+            return
+        self.configs[idx], self.configs[target] = self.configs[target], self.configs[idx]
+        self.lst_configs.delete(0, tk.END)
+        for cfg in self.configs:
+            self.lst_configs.insert(tk.END, cfg.list_label)
+        self.lst_configs.selection_set(target)
 
     def _on_del_config(self):
         sel = self.lst_configs.curselection()
@@ -363,6 +486,9 @@ class MainWindow:
 
     # ---- 工程保存/加载  [FIX-17] ----
     def _on_save_project(self):
+        if self._scanning:
+            messagebox.showinfo("提示", "扫描进行中，请先停止或等待完成再保存工程")
+            return
         path = filedialog.asksaveasfilename(
             title="保存工程", defaultextension=".json",
             filetypes=PROJECT_FILETYPES,
@@ -380,6 +506,7 @@ class MainWindow:
                     "count": cfg.count,
                     "slave_id": cfg.slave_id,
                     "addr_mode": cfg.addr_mode,
+                    "value_format": cfg.value_format,
                 }
                 for cfg in self.configs
             ],
@@ -395,6 +522,9 @@ class MainWindow:
             messagebox.showwarning("保存失败", str(exc))
 
     def _on_load_project(self):
+        if self._scanning:
+            messagebox.showinfo("提示", "扫描进行中，请先停止或等待完成再加载工程")
+            return
         path = filedialog.askopenfilename(title="加载工程", filetypes=PROJECT_FILETYPES)
         if not path:
             return
@@ -415,6 +545,7 @@ class MainWindow:
                     int(item["count"]),
                     int(item.get("slave_id", 1)),
                     int(item.get("addr_mode", 0)),
+                    item.get("value_format", "dec"),
                 )
             except (ValueError, KeyError, TypeError) as exc:
                 self._append_log(f"[工程] 跳过一条非法配置 {item}: {exc}")
@@ -429,12 +560,19 @@ class MainWindow:
         ):
             widget.delete(0, tk.END)
             widget.insert(0, str(data.get(key, default)))
+        self.cb_value_format.current(0)
+        self._update_dev_count()
         self._append_log(f"[工程] 已加载 {os.path.basename(path)}")
 
     # ---- 扫描 ----
-    def _on_start(self):
+    def _on_start(self, auto: bool = False):
         if self._scanning:
             return
+        self._stop_requested = False
+        if auto:
+            self._repeat_round += 1
+        else:
+            self._repeat_round = 0
         devices = self._parse_devices()
         if not devices:
             messagebox.showinfo("提示", "请先输入设备列表")
@@ -467,12 +605,30 @@ class MainWindow:
             messagebox.showwarning("错误", f"重试次数必须是 0-{MAX_RETRIES} 的整数")
             return
 
+        repeat_interval = 5.0
+        repeat_rounds = 0
+        if self.var_repeat.get():
+            try:
+                repeat_interval = float(self.ent_repeat_interval.get().strip())
+                if repeat_interval < 0.5:
+                    raise ValueError
+                repeat_rounds = int(self.ent_repeat_rounds.get().strip())
+                if repeat_rounds < 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning("错误", "自动重扫间隔至少 0.5 秒，轮数必须是非负整数")
+                return
+            if repeat_rounds > 0 and self._repeat_round >= repeat_rounds:
+                self._append_log("[自动重扫] 已完成指定轮数，不再继续")
+                return
+
         # [FIX-26] 大批量目标二次确认，避免误把整段网段粘进来就开扫
-        if len(devices) > BIG_DEVICE_THRESHOLD:
+        total_tasks = len(devices) * len(self.configs)
+        if not auto and (len(devices) > BIG_DEVICE_THRESHOLD or total_tasks > BIG_TASK_THRESHOLD):
             if not messagebox.askyesno(
                 "确认",
-                f"当前目标有 {len(devices)} 台设备，确认对它们发起批量读取？\n"
-                "请确保你已获得这些设备的访问授权。",
+                f"当前目标 {len(devices)} 台设备 x {len(self.configs)} 配置 = {total_tasks} 项读取，"
+                "确认发起批量读取？\n请确保你已获得这些设备的访问授权。",
             ):
                 return
 
@@ -486,12 +642,14 @@ class MainWindow:
         self.btn_start.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.NORMAL)
         self._set_scanning(True)
-        total_tasks = len(self._scan_devices) * len(self._scan_configs)
         self.progress["maximum"] = total_tasks
         self.progress["value"] = 0
-        self.lbl_status.config(text=f"扫描中… 0/{total_tasks}")
+        self.lbl_status.config(
+            text=f"扫描中… 0/{total_tasks}" + (f"（第 {self._repeat_round} 轮）" if auto else "")
+        )
         self._append_log(
-            f"[开始] {len(self._scan_devices)} 设备 x {len(self._scan_configs)} 配置，"
+            f"[{'自动重扫' if auto else '开始'}] "
+            f"{len(self._scan_devices)} 设备 x {len(self._scan_configs)} 配置，"
             f"并发={workers} 超时={timeout}s 重试={retries}"
         )
 
@@ -508,12 +666,42 @@ class MainWindow:
         self.root.after(100, self._poll_results)
 
     def _on_stop(self):
+        self._stop_requested = True
+        self._cancel_repeat()
         if self.worker:
             self.worker.stop()
             self.lbl_status.config(text="正在停止…")
             self._append_log("[停止] 已请求停止，等待进行中的读取返回…")
 
+    def _cancel_repeat(self):
+        if self._repeat_after_id is not None:
+            try:
+                self.root.after_cancel(self._repeat_after_id)
+            except tk.TclError:
+                pass
+            self._repeat_after_id = None
+
+    def _schedule_repeat(self):
+        """扫描完成后按用户设置安排下一轮，手动停止则不继续。"""
+        if not self.var_repeat.get() or self._stop_requested:
+            return
+        try:
+            interval = max(0.5, float(self.ent_repeat_interval.get().strip()))
+            rounds = int(self.ent_repeat_rounds.get().strip())
+        except ValueError:
+            self._append_log("[自动重扫] 参数非法，已停止自动重扫")
+            return
+        if rounds > 0 and self._repeat_round >= rounds:
+            self._append_log(f"[自动重扫] 已完成 {self._repeat_round} 轮，停止")
+            return
+        self._cancel_repeat()
+        self._repeat_after_id = self.root.after(
+            int(interval * 1000), lambda: self._on_start(auto=True)
+        )
+        self._append_log(f"[自动重扫] {interval:g}s 后开始第 {self._repeat_round + 1} 轮")
+
     def _on_close(self):  # [FIX-14]
+        self._cancel_repeat()
         if self.worker and self.worker.is_alive():
             if not messagebox.askyesno("确认退出", "扫描仍在进行中，确定要退出吗？"):
                 return
@@ -570,12 +758,16 @@ class MainWindow:
             row_vals[0] = device.label
             self.table.insert("", tk.END, iid=str(di), values=row_vals)
 
+        # 一行设备含多种功能码时，行背景色无法表达所有列，改由色条标识
+        self._mixed_codes = len({cfg.code for cfg in self._scan_configs}) > 1
         self._rebuild_color_bar()
         self._update_legend()
 
     def _update_legend(self):
         codes = sorted({cfg.code for cfg in self._scan_configs})
         text = "  ".join(f"■ {CODE_NAMES[c]}" for c in codes) if codes else ""
+        if len(codes) > 1:
+            text += "  |  色条按列标识功能码"
         self.lbl_legend.config(text=text)
 
     def _rebuild_color_bar(self):  # [FIX-22]
@@ -639,8 +831,11 @@ class MainWindow:
                     self._set_scanning(False)
                     self.btn_start.config(state=tk.NORMAL)
                     self.btn_stop.config(state=tk.DISABLED)
-                    self.lbl_status.config(text="完成")
+                    self.lbl_status.config(
+                        text="完成" + (f"（第 {self._repeat_round} 轮）" if self._repeat_round else "")
+                    )
                     self._append_log("[完成] 扫描结束")
+                    self._schedule_repeat()
                     return
         except queue.Empty:
             pass
@@ -678,7 +873,11 @@ class MainWindow:
             self.table.item(iid, values=values)
             # 行配色：背景=功能码，前景=状态  [FIX-22]
             code = self._scan_configs[ci].code
-            self.table.item(iid, tags=(f"st_{result.status}", f"code{code}"))
+            if self._mixed_codes:
+                tags = (f"st_{result.status}",)
+            else:
+                tags = (f"st_{result.status}", f"code{code}")
+            self.table.item(iid, tags=tags)
             self._refresh_meta_columns(di)
         except Exception:
             logger.exception("刷新表格失败 di=%s ci=%s", di, ci)  # [FIX-20]
@@ -703,6 +902,10 @@ class MainWindow:
     def _on_export(self):
         if not self._scan_configs or not self._scan_devices:
             messagebox.showinfo("提示", "还没有可导出的扫描结果")
+            return
+        if self._scanning and not messagebox.askyesno(
+            "提示", "扫描尚未结束，当前导出的是已收到的部分结果。仍然继续？"
+        ):
             return
         path = filedialog.asksaveasfilename(
             title="导出 CSV", defaultextension=".csv", filetypes=[("CSV", "*.csv")]
