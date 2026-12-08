@@ -96,9 +96,9 @@ class ScanWorker(threading.Thread):
                 self._queue.put(("log", f"  -> 异常: {err_msg}"))
                 return "fail", time.time() - t0, [], err_msg
             if code in (1, 2):
-                values = ["ON" if b else "OFF" for b in rr.bools]
+                values = ["ON" if b else "OFF" for b in rr.bits]
             else:
-                values = [f"{v:04X}" for v in rr.registers]
+                values = [str(v) for v in rr.registers]
             elapsed = time.time() - t0
             val_str = " ".join(values[:10]) + (" ..." if len(values) > 10 else "")
             self._queue.put(("log", f"  -> 成功 {elapsed*1000:.0f}ms  值={val_str}"))
@@ -163,9 +163,8 @@ class MainWindow:
         # 设备列表
         gb_dev = ttk.LabelFrame(left_frame, text="设备列表 (IP:端口，每行一个或逗号分隔)")
         gb_dev.pack(fill=tk.X, pady=(0, 8))
-        self.txt_devices = tk.Text(gb_dev, height=6, width=42)
+        self.txt_devices = tk.Text(gb_dev, height=10, width=42)
         self.txt_devices.pack(fill=tk.X, padx=4, pady=4)
-        self.txt_devices.insert("1.0", "192.168.1.10:502\n192.168.1.11:502")
         h1 = ttk.Frame(gb_dev)
         h1.pack(fill=tk.X, padx=4, pady=(0, 4))
         ttk.Button(h1, text="从文件导入…", command=self._on_import).pack(side=tk.LEFT)
@@ -177,22 +176,15 @@ class MainWindow:
         gb_cfg = ttk.LabelFrame(left_frame, text="读取配置 (勾选功能码 → 填地址/数量 → 添加)")
         gb_cfg.pack(fill=tk.X, pady=(0, 8))
 
-        # 功能码：第一行 01 02，第二行 03 04
+        # 功能码：一行 01 02 03 04
         cfg_row1 = ttk.Frame(gb_cfg)
         cfg_row1.pack(fill=tk.X, padx=4, pady=4)
         ttk.Label(cfg_row1, text="功能码:").pack(side=tk.LEFT)
         self.var_codes = []
-        for i, name in enumerate(["01 线圈", "02 离散"]):
+        for i, name in enumerate(["01 线圈", "02 离散", "03 保持", "04 输入"]):
             var = tk.BooleanVar(value=False)
             self.var_codes.append(var)
-            ttk.Checkbutton(cfg_row1, text=name, variable=var).pack(side=tk.LEFT, padx=4)
-        cfg_row2 = ttk.Frame(gb_cfg)
-        cfg_row2.pack(fill=tk.X, padx=4, pady=(0, 4))
-        ttk.Label(cfg_row2, text="").pack(side=tk.LEFT)
-        for i, name in enumerate(["03 保持", "04 输入"]):
-            var = tk.BooleanVar(value=False)
-            self.var_codes.append(var)
-            ttk.Checkbutton(cfg_row2, text=name, variable=var).pack(side=tk.LEFT, padx=4)
+            ttk.Checkbutton(cfg_row1, text=name, variable=var).pack(side=tk.LEFT, padx=3)
 
         # 起始地址 + 地址模式
         cfg_row3 = ttk.Frame(gb_cfg)
@@ -207,19 +199,15 @@ class MainWindow:
         self.cb_addr_mode.current(0)
         self.cb_addr_mode.pack(side=tk.LEFT, padx=4)
 
-        # 读取数量
+        # 读取数量 + 从站ID
         cfg_row4 = ttk.Frame(gb_cfg)
         cfg_row4.pack(fill=tk.X, padx=4, pady=4)
         ttk.Label(cfg_row4, text="读取数量:").pack(side=tk.LEFT)
         self.sp_count = ttk.Entry(cfg_row4, width=10)
         self.sp_count.insert(0, "1")
         self.sp_count.pack(side=tk.LEFT, padx=4)
-
-        # 从站ID
-        cfg_row5 = ttk.Frame(gb_cfg)
-        cfg_row5.pack(fill=tk.X, padx=4, pady=4)
-        ttk.Label(cfg_row5, text="从站ID:").pack(side=tk.LEFT)
-        self.sp_slave = ttk.Entry(cfg_row5, width=10)
+        ttk.Label(cfg_row4, text="从站ID:").pack(side=tk.LEFT, padx=(8, 0))
+        self.sp_slave = ttk.Entry(cfg_row4, width=10)
         self.sp_slave.insert(0, "1")
         self.sp_slave.pack(side=tk.LEFT, padx=4)
 
@@ -229,9 +217,10 @@ class MainWindow:
         # 已添加配置列表
         gb_list = ttk.LabelFrame(left_frame, text="已添加的读取配置")
         gb_list.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
-        self.lst_configs = tk.Listbox(gb_list, height=5)
+        self.lst_configs = tk.Listbox(gb_list, height=3)
         self.lst_configs.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
-        ttk.Button(gb_list, text="删除选中", command=self._on_del_config).pack(fill=tk.X, padx=4, pady=(0, 4))
+        ttk.Button(gb_list, text="删除选中", command=self._on_del_config).pack(side=tk.LEFT, padx=4, pady=(0, 4))
+        ttk.Button(gb_list, text="清除全部", command=self._on_clear_configs).pack(side=tk.RIGHT, padx=4, pady=(0, 4))
 
         # 读取参数
         gb_param = ttk.LabelFrame(left_frame, text="读取参数")
@@ -263,8 +252,12 @@ class MainWindow:
         # ===== 右侧表格 =====
         right_inner = ttk.Frame(right_frame)
         right_inner.pack(fill=tk.BOTH, expand=True)
+        # 功能码色条（在表头上方，用 Label place 定位）
+        self.color_bar = tk.Frame(right_inner, bg="#37474f", height=6)
+        self.color_bar.pack_propagate(False)
         self.table = ttk.Treeview(right_inner, show="headings", selectmode="browse")
         self.table.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.color_bar.pack(side=tk.TOP, fill=tk.X, before=self.table)
         sb_v = ttk.Scrollbar(right_inner, orient=tk.VERTICAL, command=self.table.yview)
         sb_v.pack(side=tk.RIGHT, fill=tk.Y)
         self.table.configure(yscrollcommand=sb_v.set)
@@ -373,6 +366,10 @@ class MainWindow:
         self.lst_configs.delete(row)
         self.configs.pop(row)
 
+    def _on_clear_configs(self):
+        self.lst_configs.delete(0, tk.END)
+        self.configs.clear()
+
     # ---- 扫描 ----
     def _on_start(self):
         devices = self._parse_devices()
@@ -411,6 +408,22 @@ class MainWindow:
             self.table.column(h, width=65, minwidth=50, anchor=tk.CENTER)
         self.table.column("设备", width=140, minwidth=100)
         self.table.column("状态", width=70, minwidth=50)
+
+        # 功能码色条：用 Label place 定位
+        for w in self.color_bar.winfo_children():
+            w.destroy()
+        col_x = 0
+        # 设备列：深灰
+        tk.Label(self.color_bar, bg="#37474f", width=140, height=1).place(x=0, y=0)
+        col_x = 140
+        # 各功能码区域
+        for ci, (code, start, count, slave_id) in enumerate(self.configs):
+            color = CODE_BG.get(code, "#37474f")
+            w = 65 * count
+            tk.Label(self.color_bar, bg=color, width=0, height=1).place(x=col_x, y=0, width=w)
+            col_x += w
+        # 状态列：深灰
+        tk.Label(self.color_bar, bg="#37474f", width=0, height=1).place(x=col_x, y=0, width=70)
 
         # 配置 tag 颜色
         for code, bg, fg in [(1, CODE_BG[1], CODE_FG[1]), (2, CODE_BG[2], CODE_FG[2]),
